@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>追加練習の予約</title>
+<style>
+body{font-family:sans-serif;margin:0;padding:16px;background:#f6f7f6;color:#222}
+h1{font-size:20px;margin:0 0 12px}
+nav{display:flex;gap:8px;margin-bottom:12px}
+button{font-size:16px;padding:12px;border:1px solid #067a3b;border-radius:8px;background:#fff;color:#067a3b}
+nav button{flex:1}
+button.on,#send{background:#067a3b;color:#fff}
+button:disabled{opacity:.4}
+label.field{display:block;margin:12px 0 4px;font-weight:bold}
+select{width:100%;font-size:16px;padding:10px}
+.slot{display:flex;gap:12px;align-items:center;background:#fff;padding:14px;border-radius:8px;margin:6px 0}
+.slot input{width:22px;height:22px}
+.slot.off{color:#999}
+#total{font-weight:bold;margin:12px 0}
+#send{width:100%}
+.item{background:#fff;padding:12px;border-radius:8px;margin:6px 0}
+.item.cancel{color:#999;text-decoration:line-through}
+#msg{white-space:pre-wrap;background:#fff8d6;padding:12px;border-radius:8px;margin-bottom:12px}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<h1>追加練習</h1>
+<div id="msg">読み込み中です…</div>
+<main id="app" hidden>
+  <nav><button id="tabBook" class="on">申請・変更</button><button id="tabList">予約一覧</button></nav>
+  <label class="field" for="student">生徒</label><select id="student"></select>
+  <section id="book">
+    <label class="field" for="date">日付</label><select id="date"></select>
+    <div id="slots"></div>
+    <div id="total"></div>
+    <button id="send">この内容で申請する</button>
+  </section>
+  <section id="list" hidden>
+    <label class="field" for="month">年月</label><select id="month"></select>
+    <div id="items"></div>
+  </section>
+</main>
+<script src="https://static.line-scdn.net/liff/edge/2/sdk.js"></script>
+<script>
+// ▼ 自分の値に書き換えてください
+const LIFF_ID = 'ここにLIFF ID';
+const API_URL = 'https://script.google.com/macros/s/AKfycbxEQoQh1JzHWK2ArBSevKsyO1CBLIsv-pQFLL4Dn48UebLPofrVWalu8xsm6rjprYLU/exec';
+// ▲
+
+const $ = id => document.getElementById(id);
+const WEEK = '日月火水木金土';
+let data, busy = false;
+
+const label = d => d + '（' + WEEK[new Date(d.replace(/\//g, '-') + 'T00:00:00Z').getUTCDay()] + '）';
+const mins = t => Number(t.slice(0, 2)) * 60 + Number(t.slice(3));
+const days = () => data.days[$('student').value] || {};
+const mineOn = t => mine().find(r => r.date === $('date').value && r.start === t && r.status === '予約');
+const endOf = t => mineOn(t)?.end || days()[$('date').value][t];
+const total = list => { const m = list.reduce((s, [a, b]) => s + mins(b) - mins(a), 0); return m / 60 + '時間・' + Math.round(m / 60 * data.feePerHour) + '円'; };
+const show = text => { $('msg').textContent = text; $('msg').hidden = !text; if (text) window.scrollTo(0, 0); };
+
+async function api(body) {
+  const res = await fetch(API_URL + '?api=1', { method: 'POST', body: JSON.stringify({ ...body, idToken: liff.getIDToken() }) });
+  const json = await res.json();
+  if (json.relogin && !sessionStorage.getItem('relogin')) {
+    sessionStorage.setItem('relogin', '1');
+    liff.logout();
+    if (liff.isInClient()) location.reload(); else liff.login({ redirectUri: location.href });
+  }
+  if (!json.ok) throw new Error(json.error);
+  sessionStorage.removeItem('relogin');
+  return json;
+}
+
+function options(select, values, text) {
+  const old = select.value;
+  select.replaceChildren(...values.map(v => new Option(text(v), v)));
+  if (values.includes(old)) select.value = old;
+}
+
+const mine = () => data.reservations.filter(r => r.studentId === $('student').value);
+const booked = () => mine().filter(r => r.date === $('date').value && r.status === '予約').map(r => r.start);
+
+function renderDates() {
+  const set = new Set();
+  Object.entries(days()).forEach(([d, slots]) => { if (Object.keys(slots).some(t => d + ' ' + t > data.now)) set.add(d); });
+  mine().forEach(r => { if (r.status === '予約' && r.date + ' ' + r.start > data.now) set.add(r.date); });
+  options($('date'), [...set].sort(), label);
+  renderSlots();
+}
+
+function renderSlots() {
+  const date = $('date').value, has = booked();
+  const times = date ? [...new Set([...Object.keys(days()[date] || {}), ...has])].sort() : [];
+  $('slots').replaceChildren(...times.map(t => {
+    const row = document.createElement('label'), box = document.createElement('input'), span = document.createElement('span');
+    const past = date + ' ' + t <= data.now;
+    box.type = 'checkbox'; box.value = t; box.checked = has.includes(t); box.disabled = past;
+    box.onchange = renderTotal;
+    span.textContent = t + '～' + endOf(t) + (past ? '（変更不可）' : has.includes(t) ? '（予約中）' : '');
+    row.className = 'slot' + (past ? ' off' : '');
+    row.append(box, span);
+    return row;
+  }));
+  if (!date) $('slots').textContent = '追加練習として選べる日程はありません';
+  renderTotal();
+}
+
+const checked = () => [...document.querySelectorAll('#slots input:checked')].map(b => b.value);
+
+function renderTotal() {
+  const now = checked(), before = booked();
+  $('total').textContent = 'この日の合計：' + total(now.map(t => [t, endOf(t)]));
+  $('send').disabled = busy || (now.length === before.length && now.every(t => before.includes(t)));
+}
+
+function renderMonths() {
+  const current = data.now.slice(0, 7);
+  const months = [...new Set([current, ...mine().map(r => r.date.slice(0, 7))])].sort().reverse();
+  const first = !$('month').value;
+  options($('month'), months, m => m.replace('/', '年') + '月');
+  if (first) $('month').value = current;
+  renderItems();
+}
+
+function renderItems() {
+  const list = mine().filter(r => r.date.startsWith($('month').value))
+    .sort((a, b) => (a.date + a.start).localeCompare(b.date + b.start));
+  const active = list.filter(r => r.status === '予約');
+  const head = document.createElement('p');
+  head.textContent = list.length ? '予約 ' + total(active.map(r => [r.start, r.end])) : 'この月の予約はありません';
+  $('items').replaceChildren(head, ...list.map(r => {
+    const div = document.createElement('div');
+    div.className = 'item' + (r.status === '予約' ? '' : ' cancel');
+    div.textContent = label(r.date) + ' ' + r.start + '～' + r.end + '　' + r.status;
+    return div;
+  }));
+}
+
+const renderAll = () => { renderDates(); renderMonths(); };
+
+function tab(book) {
+  $('book').hidden = !book; $('list').hidden = book;
+  $('tabBook').className = book ? 'on' : ''; $('tabList').className = book ? '' : 'on';
+}
+
+async function send() {
+  const slots = checked();
+  if (!confirm(label($('date').value) + '\n' + (slots.length ? slots.join('、') + ' 開始の枠' : 'この日の予約をすべて取り消し') + '\nで申請しますか？')) return;
+  busy = true; $('send').disabled = true; show('送信中です…');
+  try {
+    data = await api({ action: 'save', studentId: $('student').value, date: $('date').value, slots });
+    renderAll();
+    show(data.summary);
+    try {
+      // 本人の発言として送り、公式アカウントが受付内容を返信する
+      await liff.sendMessages([{ type: 'text', text: '予約確認 ' + data.receipt }]);
+    } catch (e) {
+      show(data.summary + '\n\n※トークに送れませんでした。トークで「予約確認」と送ると内容を確認できます。');
+    }
+  } catch (e) {
+    show(e.message + '\n反映状況は画面を開き直して確認してください。');
+  } finally {
+    busy = false; renderTotal();
+  }
+}
+
+async function start() {
+  try {
+    await liff.init({ liffId: LIFF_ID });
+    if (!liff.isLoggedIn()) return liff.login({ redirectUri: location.href });
+    data = await api({ action: 'init' });
+    if (!data.students.length) return show('在籍中の生徒が登録されていません。トークで「登録」と送ってください。');
+    const names = Object.fromEntries(data.students.map(s => [s.id, s.name]));
+    options($('student'), data.students.map(s => s.id), id => names[id]);
+    $('student').onchange = () => { show(''); renderAll(); };
+    $('date').onchange = () => { show(''); renderSlots(); };
+    $('month').onchange = renderItems;
+    $('tabBook').onclick = () => tab(true);
+    $('tabList').onclick = () => tab(false);
+    $('send').onclick = send;
+    renderAll();
+    $('app').hidden = false; show('');
+  } catch (e) {
+    show('読み込めませんでした：' + e.message);
+  }
+}
+start();
+</script>
+</body>
+</html>
